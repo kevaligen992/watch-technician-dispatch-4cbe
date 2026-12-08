@@ -11,6 +11,11 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from watch_calib_ab.caliber_ortho_matrix.contracts import ArbitratedLayerMatrix
+from watch_calib_ab.dispatch_adjudicator.contracts import (
+    ADJUDICATION_EVENT_KIND,
+    DispatchAdjudication,
+    adjudication_to_dict,
+)
 from watch_calib_ab.exp_wal_store import HorologyExpWalStore
 from watch_calib_ab.rework_cap_breaker.contracts import BreakerDecision
 from watch_calib_ab.watch_req_router.contracts import RoutedDispatchDecision
@@ -155,6 +160,71 @@ class CaliberAbLedgerService:
         )
         self._summary_cache.clear()
         return self._to_record(row)
+
+    def record_dispatch_adjudication(
+        self,
+        adjudication: DispatchAdjudication,
+        payload: dict[str, Any] | None = None,
+    ) -> tuple[LedgerRecord, dict[str, Any]]:
+        """Persist a full dispatch verdict sheet as a single hash-chain voucher.
+
+        The store transaction enforces request-id idempotency and the pinned
+        config version/hash guard, so a retried dispatch returns the original
+        sheet and a config drift before commit rejects the old combination.
+        """
+        sheet = adjudication_to_dict(adjudication)
+        final = adjudication.final_dispatch
+        ledger_payload = payload or {
+            "kind": "DISPATCH_ADJUDICATION_V1",
+            "request_id": adjudication.request_id,
+            "dispatcher_id": adjudication.dispatcher_id,
+            "caliber_code": adjudication.caliber_code,
+            "complication": adjudication.complication,
+            "decision_status": adjudication.decision_status,
+            "config_version": adjudication.config_version,
+            "config_hash": adjudication.config_hash,
+            "original_combo_hash": adjudication.original_combo_hash,
+            "adopted_combo_hash": adjudication.adopted_combo_hash,
+            "recommended_combo": list(adjudication.adopted_combo),
+            "final_dispatch": dict(final),
+            "adjudication": sheet,
+        }
+        outcome = self.store.commit_dispatch_adjudication(
+            adjudication_id=adjudication.adjudication_id,
+            request_id=adjudication.request_id,
+            expected_config_version=adjudication.config_version,
+            expected_config_hash=adjudication.config_hash,
+            event_kind=ADJUDICATION_EVENT_KIND,
+            exp_id=str(final.get("dispatch_exp_id") or "control_baseline"),
+            arm=str(final.get("dispatch_arm") or "control_baseline"),
+            ledger_payload=ledger_payload,
+            sheet=sheet,
+            original_combo_hash=adjudication.original_combo_hash,
+            adopted_combo_hash=adjudication.adopted_combo_hash,
+            decision_status=adjudication.decision_status,
+            degraded_store=adjudication.degraded_store,
+        )
+        self._summary_cache.clear()
+        ledger_row = outcome.get("ledger")
+        if ledger_row is None:  # pragma: no cover - defensive
+            raise RuntimeError("Adjudication commit did not return a ledger row")
+        record = self._to_record(ledger_row)
+        return record, {
+            "replayed": bool(outcome.get("replayed")),
+            "adjudication_row": outcome.get("adjudication"),
+        }
+
+    def get_adjudication_sheet(self, request_id: str) -> dict[str, Any] | None:
+        """Return the stored adjudication row (sheet + cached response) by request id."""
+        return self.store.get_adjudication_by_request_id(request_id)
+
+    def save_adjudication_response(self, adjudication_id: str, response: dict[str, Any]) -> None:
+        """Cache the exact API/pipeline response for an adjudication sheet."""
+        self.store.save_adjudication_response(adjudication_id, response)
+
+    def list_adjudications(self, limit: int = 100) -> list[dict[str, Any]]:
+        """List stored adjudication sheets."""
+        return self.store.list_adjudications(limit=limit)
 
     def record_breaker_trip(
         self,

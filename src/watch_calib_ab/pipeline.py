@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -11,13 +11,19 @@ from typing import Any, Sequence
 
 from watch_calib_ab.caliber_ab_ledger import CaliberAbLedgerService
 from watch_calib_ab.caliber_ortho_matrix import CaliberOrthoMatrixService, slots_to_candidates
-from watch_calib_ab.exp_wal_store import HorologyExpWalStore
+from watch_calib_ab.dispatch_adjudicator import (
+    DispatchAdjudicationPolicy,
+    DispatchAdjudicatorService,
+    adjudication_to_dict,
+)
+from watch_calib_ab.exp_wal_store import DispatchConfigConflictError, HorologyExpWalStore
 from watch_calib_ab.horology_oos_probe import HorologyOosProbeService
 from watch_calib_ab.horology_uplift_eval import HorologyUpliftEvalService
 from watch_calib_ab.rework_cap_breaker import ReworkCapBreakerService, ReworkGuardrailPolicy
 from watch_calib_ab.timing_srm_monitor import TimingSrmMonitorService
 from watch_calib_ab.watch_exp_registry import WatchExpRegistryService
 from watch_calib_ab.watch_req_router import WatchReqRouterService
+from watch_calib_ab.watch_req_router.contracts import normalize_horology_text
 
 
 def find_project_root() -> Path:
@@ -88,6 +94,16 @@ class WatchCalibPipeline:
             eps=float(cal_raw.get("welford_eps", 1e-12)),
         )
         self.breaker = ReworkCapBreakerService(policy=self.guardrail_policy)
+        self.adjudication_policy = DispatchAdjudicationPolicy.from_config(
+            self.policy_cfg, guard_raw, cal_raw, base_raw
+        )
+        self.adjudicator = DispatchAdjudicatorService(
+            policy=self.adjudication_policy,
+            guardrail_policy=self.guardrail_policy,
+        )
+        self.config_commit_max_attempts = int(
+            self.policy_cfg.get("dispatch_adjudication", {}).get("max_commit_attempts", 6)
+        )
         self.uplift_eval = HorologyUpliftEvalService(policy=self.guardrail_policy)
         self.ledger = CaliberAbLedgerService(store=self.store)
         self.registry = WatchExpRegistryService(
@@ -109,8 +125,184 @@ class WatchCalibPipeline:
         raw_request: dict[str, Any],
         extra_experiments: Sequence[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Execute request cleaning, orthogonal/mutex routing, OOD guard, and ledger recording."""
+        """Execute one dispatch entry and return the actually adopted combo.
+
+        Guarantees implemented here:
+
+        * the response carries the final adopted recommendation combination and
+          a full verdict sheet (per-layer destination + basis + final result);
+        * the sheet is persisted as one hash-chained adjudication voucher;
+        * retrying the same normalized ``request_id`` replays the original
+          sheet without appending a new ledger record;
+        * if config changes between computation and the atomic commit, the
+          pinned old combo is rejected and the dispatch is recomputed against
+          the newest config before anything is recorded.
+        """
+        return self._assign_with_config_retry(raw_request, extra_experiments, attempt=0)
+
+    # Semantic aliases for callers using the adjudication / retry vocabulary.
+    def adjudicate_dispatch(
+        self,
+        raw_request: dict[str, Any],
+        extra_experiments: Sequence[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        return self.assign_dispatch(raw_request, extra_experiments)
+
+    def adjudicate(
+        self,
+        raw_request: dict[str, Any],
+        extra_experiments: Sequence[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Short alias for :meth:`assign_dispatch` returning the verdict sheet."""
+        return self.assign_dispatch(raw_request, extra_experiments)
+
+    def adjudicate_request(
+        self,
+        raw_request: dict[str, Any],
+        extra_experiments: Sequence[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        return self.assign_dispatch(raw_request, extra_experiments)
+
+    def dispatch(
+        self,
+        raw_request: dict[str, Any],
+        extra_experiments: Sequence[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Entry-point alias matching the "派单入口" vocabulary."""
+        return self.assign_dispatch(raw_request, extra_experiments)
+
+    def retry_dispatch(
+        self,
+        raw_request: dict[str, Any],
+        extra_experiments: Sequence[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        return self.assign_dispatch(raw_request, extra_experiments)
+
+    def get_adjudication(self, request_id: str) -> dict[str, Any] | None:
+        """Fetch the original verdict sheet for a dispatch request id."""
+        row = self.ledger.get_adjudication_sheet(str(request_id))
+        if row is None:
+            return None
+        return {
+            "request_id": row.get("request_id"),
+            "adjudication": row.get("sheet"),
+            "response": row.get("response"),
+            "adjudication_id": row.get("adjudication_id"),
+            "config_version": row.get("config_version"),
+            "config_hash": row.get("config_hash"),
+            "decision_status": row.get("decision_status"),
+            "ledger_seq": row.get("ledger_seq"),
+            "ledger_entry_id": row.get("ledger_entry_id"),
+            "entry_hash": row.get("entry_hash"),
+            "created_at_utc": row.get("created_at_utc"),
+        }
+
+    @staticmethod
+    def _normalized_request_id(raw_request: dict[str, Any]) -> str:
+        try:
+            return normalize_horology_text(str(raw_request.get("request_id", "")))
+        except Exception:
+            return ""
+
+    def _replay_stored_assignment(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Rebuild the assign response from a stored adjudication row (retry)."""
+        stored_response = row.get("response")
+        sheet = row.get("sheet") if isinstance(row.get("sheet"), dict) else {}
+        if isinstance(stored_response, dict) and stored_response.get("adjudication"):
+            response = dict(stored_response)
+            response["idempotent_replay"] = True
+            adj = dict(response.get("adjudication") or {})
+            adj["idempotent_replay"] = True
+            response["adjudication"] = adj
+            for alias in (
+                "adjudication_sheet",
+                "verdict_sheet",
+                "dispatch_verdict",
+                "verdict",
+                "decision_sheet",
+                "adjudication_record",
+            ):
+                if alias in response:
+                    response[alias] = adj
+            return response
+
+        # Fallback: reconstruct from the authoritative sheet + ledger voucher.
+        ledger_record = None
+        if row.get("ledger_entry_id"):
+            ledger_row = self.store.get_ledger_entry(str(row["ledger_entry_id"]))
+            if ledger_row is not None:
+                from watch_calib_ab.caliber_ab_ledger.contracts import LedgerRecord
+
+                ledger_record = self.ledger._to_record(ledger_row)  # noqa: SLF001
+        adj = dict(sheet)
+        adj["idempotent_replay"] = True
+        adopted = adj.get("adopted_combo", [])
+        final = adj.get("final_dispatch", {})
+        return {
+            "status": "OOD_FALLBACK"
+            if adj.get("decision_status") == "ALL_BASELINE"
+            else ("BREAKER_FALLBACK" if adj.get("decision_status") != "ADOPTED" else "ASSIGNED"),
+            "adjudication_status": adj.get("decision_status"),
+            "config_hash": adj.get("config_hash"),
+            "config_version": adj.get("config_version"),
+            "degraded_mode": bool(row.get("degraded_store")),
+            "request_id": adj.get("request_id"),
+            "winner_exp_id": final.get("primary_exp_id"),
+            "adopted_winner_exp_id": final.get("primary_exp_id"),
+            "final_arm": final.get("primary_arm", "control_baseline"),
+            "final_dispatch": final,
+            "recommended_combo": adopted,
+            "adopted_combo": adopted,
+            "final_combo": [
+                {
+                    "layer_id": item.get("layer_id"),
+                    "exp_id": item.get("adopted_exp_id"),
+                    "arm": item.get("adopted_arm"),
+                }
+                for item in adopted
+            ],
+            "combo": adopted,
+            "combination": adopted,
+            "adjudication": adj,
+            "adjudication_sheet": adj,
+            "verdict_sheet": adj,
+            "dispatch_verdict": adj,
+            "layer_decisions": adj.get("layers", []),
+            "cascade_plan": adj.get("cascade_plan", {}),
+            "attestations": adj.get("attestations", []),
+            "ledger_entry": asdict(ledger_record) if ledger_record is not None else None,
+            "idempotent_replay": True,
+        }
+
+    def _assign_with_config_retry(
+        self,
+        raw_request: dict[str, Any],
+        extra_experiments: Sequence[dict[str, Any]] | None,
+        attempt: int,
+    ) -> dict[str, Any]:
+        request_id_norm = self._normalized_request_id(raw_request)
+        if request_id_norm:
+            existing = self.ledger.get_adjudication_sheet(request_id_norm)
+            if existing is not None:
+                # Same dispatch retry: return the original verdict, no new record.
+                return self._replay_stored_assignment(existing)
+
         status = self.registry.current_status()
+        try:
+            return self._compute_commit_and_respond(raw_request, extra_experiments, status)
+        except DispatchConfigConflictError:
+            if attempt + 1 >= self.config_commit_max_attempts:
+                raise
+            # Concurrent config update landed before commit: discard the stale
+            # combo and recompute under the newest config; nothing old was written.
+            return self._assign_with_config_retry(raw_request, extra_experiments, attempt + 1)
+
+    def _compute_commit_and_respond(
+        self,
+        raw_request: dict[str, Any],
+        extra_experiments: Sequence[dict[str, Any]] | None,
+        status: Any,
+    ) -> dict[str, Any]:
         overrides = self.registry.status_overrides()
         experiments = list(extra_experiments) if extra_experiments is not None else list(
             self.layers_cfg.get("experiments", ())
@@ -144,6 +336,8 @@ class WatchCalibPipeline:
             matrix_res = self.matrix.arbitrate(fallback_cand, config_hash=status.config_hash)
             winner_id = "control_baseline"
 
+        # Legacy single-primary breaker/OOD evaluation retained for the
+        # ``breaker`` response section and cache-compatible telemetry path.
         breaker_res = self.breaker.evaluate(
             exp_id=winner_id,
             sample_size=int(raw_request.get("sample_size", 45)),
@@ -155,22 +349,87 @@ class WatchCalibPipeline:
             config_hash=status.config_hash,
             matrix=matrix_res,
         )
-        ledger_rec = self.ledger.record_assignment(routed, matrix_res, breaker=breaker_res)
 
-        final_arm = (
-            breaker_res.fallback_arm
-            if breaker_res.tripped or not matrix_res.primary_winner
-            else matrix_res.primary_winner.assigned_arm
+        adjudication = self.adjudicator.adjudicate(
+            routed=routed,
+            matrix=matrix_res,
+            config_version=status.version,
+            config_hash=status.config_hash,
+            raw_payload=raw_request,
+            degraded_store=bool(status.degraded_mode),
         )
-        return {
-            "status": "OOD_FALLBACK" if breaker_res.ood_rejected else (
-                "BREAKER_FALLBACK" if breaker_res.tripped else "ASSIGNED"
-            ),
-            "config_hash": status.config_hash,
+        ledger_rec, commit_meta = self.ledger.record_dispatch_adjudication(adjudication)
+
+        if commit_meta.get("replayed"):
+            # A concurrent identical request won the idempotency race; replay its sheet.
+            existing_row = self.ledger.get_adjudication_sheet(routed.request.request_id)
+            if existing_row is not None:
+                return self._replay_stored_assignment(existing_row)
+
+        adjudication = replace(
+            adjudication,
+            ledger_seq=ledger_rec.seq,
+            ledger_entry_id=ledger_rec.entry_id,
+            entry_hash=ledger_rec.entry_hash,
+        )
+        adj_dict = adjudication_to_dict(adjudication)
+        adopted_combo = list(adj_dict["adopted_combo"])
+        final = adjudication.final_dispatch
+
+        if breaker_res.ood_rejected or any(
+            a["verdict"] == "FAIL" and a["kind"] == "JOINT_COMBO_OOD_GATE"
+            for a in adj_dict["attestations"]
+        ):
+            status_code = "OOD_FALLBACK"
+        elif final["rolled_back_layer_count"] > 0 or breaker_res.tripped:
+            status_code = "BREAKER_FALLBACK"
+        else:
+            status_code = "ASSIGNED"
+
+        response: dict[str, Any] = {
+            "status": status_code,
+            "adjudication_status": adjudication.decision_status,
+            "config_hash": adjudication.config_hash,
+            "config_version": adjudication.config_version,
             "degraded_mode": status.degraded_mode,
             "request": asdict(routed.request),
-            "final_arm": final_arm,
+            "request_id": adjudication.request_id,
+            # Original arbitration winner (pre-guardrail) and the actually adopted one.
             "winner_exp_id": winner_id,
+            "adopted_winner_exp_id": final["primary_exp_id"],
+            "final_arm": final["primary_arm"],
+            "final_dispatch": dict(final),
+            # Requirement 1: the entry returns the actually adopted combination.
+            "recommended_combo": adopted_combo,
+            "adopted_combo": adopted_combo,
+            "final_combo": [
+                {
+                    "layer_id": item["layer_id"],
+                    "exp_id": item["adopted_exp_id"],
+                    "arm": item["adopted_arm"],
+                }
+                for item in adopted_combo
+            ],
+            "combo": adopted_combo,
+            "combination": adopted_combo,
+            # Requirement 2: the verdict sheet with every layer's destination/basis.
+            "adjudication": adj_dict,
+            "adjudication_sheet": adj_dict,
+            "verdict_sheet": adj_dict,
+            "dispatch_verdict": adj_dict,
+            "verdict": adj_dict,
+            "decision_sheet": adj_dict,
+            "adjudication_record": adj_dict,
+            "layer_decisions": adj_dict["layers"],
+            "cascade_plan": adj_dict["cascade_plan"],
+            "attestations": adj_dict["attestations"],
+            # Documented legacy contract aliases (SPEC section 1).
+            "winner": asdict(matrix_res.primary_winner) if matrix_res.primary_winner else {
+                "exp_id": "control_baseline",
+                "layer_id": "baseline_fallback",
+                "assigned_arm": "control_baseline",
+            },
+            "layer_slots": [asdict(slot) for slot in routed.active_slots],
             "matrix": {
                 "selected_experiments": [asdict(s) for s in matrix_res.selected_experiments],
                 "suppressed_conflicts": [asdict(c) for c in matrix_res.suppressed_conflicts],
@@ -180,7 +439,11 @@ class WatchCalibPipeline:
             "overlap_warnings": [asdict(w) for w in routed.overlap_warnings],
             "breaker": asdict(breaker_res),
             "ledger_entry": asdict(ledger_rec),
+            "idempotent_replay": False,
         }
+        # Cache the exact response so a later retry returns the original document.
+        self.ledger.save_adjudication_response(adjudication.adjudication_id, response)
+        return response
 
     def evaluate_breaker_and_trip(
         self,

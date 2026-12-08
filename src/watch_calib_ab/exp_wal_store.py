@@ -8,9 +8,28 @@ import os
 import sqlite3
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+
+def build_ledger_entry_hash(
+    prev_hash: str,
+    entry_id: str,
+    event_kind: str,
+    request_id: str,
+    exp_id: str,
+    arm: str,
+    config_hash: str,
+    canonical_payload: str,
+) -> str:
+    """Compute the SHA-256 hash-link digest for one ledger row."""
+    digest_input = (
+        f"{prev_hash}|{entry_id}|{event_kind}|{request_id}|"
+        f"{exp_id}|{arm}|{config_hash}|{canonical_payload}"
+    )
+    return hashlib.sha256(digest_input.encode("utf-8")).hexdigest()
 
 
 class StaleVersionError(RuntimeError):
@@ -22,6 +41,37 @@ class StaleVersionError(RuntimeError):
         super().__init__(
             f"Stale config version: expected={expected_version}, actual={actual_version}"
         )
+
+
+class DispatchConfigConflictError(StaleVersionError):
+    """Raised when a pinned dispatch combo's config changed before it was recorded.
+
+    The not-yet-ledgered old-version combination is rejected at the atomic commit
+    point so it can never take effect.  Carries both version and config_hash
+    snapshots for the HTTP 409 mapping and retry orchestration.
+    """
+
+    def __init__(
+        self,
+        expected_config_version: int,
+        actual_version: int,
+        expected_config_hash: str = "",
+        actual_config_hash: str = "",
+    ) -> None:
+        self.expected_config_version = int(expected_config_version)
+        self.expected_version = int(expected_config_version)
+        self.actual_version = int(actual_version)
+        self.expected_config_hash = expected_config_hash
+        self.actual_config_hash = actual_config_hash
+        super().__init__(self.expected_version, self.actual_version)
+        self.message = (
+            "Dispatch combo config drifted before commit: "
+            f"expected_version={self.expected_version}({expected_config_hash[:12]}), "
+            f"actual_version={self.actual_version}({actual_config_hash[:12]})"
+        )
+
+    def __str__(self) -> str:
+        return self.message
 
 
 @dataclass(frozen=True)
@@ -169,6 +219,30 @@ class HorologyExpWalStore:
                     created_at_utc INTEGER NOT NULL
                 )
                 """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dispatch_adjudications (
+                    adjudication_id TEXT PRIMARY KEY,
+                    request_id TEXT NOT NULL UNIQUE,
+                    config_version INTEGER NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    original_combo_hash TEXT NOT NULL DEFAULT '',
+                    adopted_combo_hash TEXT NOT NULL DEFAULT '',
+                    decision_status TEXT NOT NULL,
+                    degraded_store INTEGER NOT NULL DEFAULT 0,
+                    sheet_json TEXT NOT NULL,
+                    response_json TEXT,
+                    ledger_seq INTEGER,
+                    ledger_entry_id TEXT,
+                    entry_hash TEXT,
+                    created_at_utc INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_dispatch_adjudications_request "
+                "ON dispatch_adjudications(request_id)"
             )
             row = conn.execute("SELECT version, config_hash FROM exp_config_state WHERE id = 1").fetchone()
             if row is None:
@@ -357,8 +431,9 @@ class HorologyExpWalStore:
             conn.execute("BEGIN IMMEDIATE")
             last = conn.execute("SELECT entry_hash FROM ab_ledger ORDER BY seq DESC LIMIT 1").fetchone()
             prev_hash = str(last["entry_hash"]) if last is not None else "0" * 64
-            digest_input = f"{prev_hash}|{entry_id}|{event_kind}|{request_id}|{exp_id}|{arm}|{config_hash}|{canonical_payload}"
-            entry_hash = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()
+            entry_hash = build_ledger_entry_hash(
+                prev_hash, entry_id, event_kind, request_id, exp_id, arm, config_hash, canonical_payload
+            )
             conn.execute(
                 """
                 INSERT INTO ab_ledger (
@@ -403,6 +478,221 @@ class HorologyExpWalStore:
         finally:
             conn.close()
 
+    def _ledger_row_from_db(self, row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["payload"] = json.loads(item.pop("payload_json"))
+        return item
+
+    def commit_dispatch_adjudication(
+        self,
+        *,
+        adjudication_id: str,
+        request_id: str,
+        expected_config_version: int,
+        expected_config_hash: str,
+        event_kind: str,
+        exp_id: str,
+        arm: str,
+        ledger_payload: dict[str, Any],
+        sheet: dict[str, Any],
+        original_combo_hash: str = "",
+        adopted_combo_hash: str = "",
+        decision_status: str = "",
+        degraded_store: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically persist an adjudication sheet and its hash-chain voucher.
+
+        Inside one ``BEGIN IMMEDIATE`` transaction this method enforces, in
+        order:
+
+        1. **Idempotency** -- a completed adjudication for the normalized
+           ``request_id`` is returned untouched (no extra ledger row);
+        2. **Config pinning** -- the combo's pinned ``(version, config_hash)``
+           must equal the persisted config state at commit time; a concurrent
+           config update makes the old un-recorded combo raise
+           :class:`DispatchConfigConflictError` with zero writes;
+        3. **Hash-chain append** -- the adjudication voucher is linked to the
+           previous ledger head exactly like every other ledger entry.
+        """
+        now = int(time.time())
+        canonical_payload = json.dumps(
+            ledger_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        )
+        sheet_json = json.dumps(sheet, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        entry_id = f"adj_{uuid.uuid4().hex[:16]}"
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+
+            existing = conn.execute(
+                "SELECT * FROM dispatch_adjudications WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            if existing is not None:
+                conn.execute("COMMIT")
+                adj_row = dict(existing)
+                adj_row["sheet"] = json.loads(adj_row.pop("sheet_json"))
+                response_raw = adj_row.pop("response_json", None)
+                adj_row["response"] = json.loads(response_raw) if response_raw else None
+                ledger_row = None
+                if adj_row.get("ledger_entry_id"):
+                    led = conn.execute(
+                        "SELECT * FROM ab_ledger WHERE entry_id = ?",
+                        (adj_row["ledger_entry_id"],),
+                    ).fetchone()
+                    if led is not None:
+                        ledger_row = self._ledger_row_from_db(led)
+                return {"replayed": True, "adjudication": adj_row, "ledger": ledger_row}
+
+            state = conn.execute(
+                "SELECT version, config_hash FROM exp_config_state WHERE id = 1"
+            ).fetchone()
+            current_version = int(state["version"])
+            current_hash = str(state["config_hash"])
+            if (
+                int(expected_config_version) != current_version
+                or str(expected_config_hash) != current_hash
+            ):
+                conn.execute("ROLLBACK")
+                raise DispatchConfigConflictError(
+                    expected_config_version=int(expected_config_version),
+                    actual_version=current_version,
+                    expected_config_hash=str(expected_config_hash),
+                    actual_config_hash=current_hash,
+                )
+
+            last = conn.execute(
+                "SELECT entry_hash FROM ab_ledger ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            prev_hash = str(last["entry_hash"]) if last is not None else "0" * 64
+            entry_hash = build_ledger_entry_hash(
+                prev_hash,
+                entry_id,
+                event_kind,
+                request_id,
+                exp_id,
+                arm,
+                str(expected_config_hash),
+                canonical_payload,
+            )
+            conn.execute(
+                """
+                INSERT INTO ab_ledger (
+                    entry_id, event_kind, request_id, exp_id, arm,
+                    config_hash, payload_json, prev_hash, entry_hash, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry_id,
+                    event_kind,
+                    request_id,
+                    exp_id,
+                    arm,
+                    str(expected_config_hash),
+                    canonical_payload,
+                    prev_hash,
+                    entry_hash,
+                    now,
+                ),
+            )
+            seq_row = conn.execute(
+                "SELECT seq FROM ab_ledger WHERE entry_id = ?", (entry_id,)
+            ).fetchone()
+            ledger_seq = int(seq_row["seq"])
+
+            conn.execute(
+                """
+                INSERT INTO dispatch_adjudications (
+                    adjudication_id, request_id, config_version, config_hash,
+                    original_combo_hash, adopted_combo_hash, decision_status,
+                    degraded_store, sheet_json, response_json,
+                    ledger_seq, ledger_entry_id, entry_hash, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+                """,
+                (
+                    adjudication_id,
+                    request_id,
+                    int(expected_config_version),
+                    str(expected_config_hash),
+                    original_combo_hash,
+                    adopted_combo_hash,
+                    decision_status,
+                    1 if degraded_store else 0,
+                    sheet_json,
+                    ledger_seq,
+                    entry_id,
+                    entry_hash,
+                    now,
+                ),
+            )
+            conn.execute("COMMIT")
+
+            ledger_db_row = conn.execute(
+                "SELECT * FROM ab_ledger WHERE entry_id = ?", (entry_id,)
+            ).fetchone()
+            ledger_row = self._ledger_row_from_db(ledger_db_row)
+            adj_row = self.get_adjudication_by_request_id(request_id)
+            return {"replayed": False, "adjudication": adj_row, "ledger": ledger_row}
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def save_adjudication_response(self, adjudication_id: str, response: dict[str, Any]) -> None:
+        """Cache the exact pipeline response alongside the authoritative sheet."""
+        encoded = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
+        conn = self._connect()
+        try:
+            conn.execute(
+                "UPDATE dispatch_adjudications SET response_json = ? WHERE adjudication_id = ?",
+                (encoded, adjudication_id),
+            )
+        finally:
+            conn.close()
+
+    def get_adjudication_by_request_id(self, request_id: str) -> dict[str, Any] | None:
+        """Fetch the stored adjudication sheet (with parsed JSON) for a request."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM dispatch_adjudications WHERE request_id = ?",
+                (str(request_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            item = dict(row)
+            item["sheet"] = json.loads(item.pop("sheet_json"))
+            response_raw = item.pop("response_json", None)
+            item["response"] = json.loads(response_raw) if response_raw else None
+            item["degraded_store"] = bool(item.get("degraded_store"))
+            return item
+        finally:
+            conn.close()
+
+    def list_adjudications(self, limit: int = 100) -> list[dict[str, Any]]:
+        """List adjudication summaries ordered by creation."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM dispatch_adjudications ORDER BY created_at_utc ASC, rowid ASC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            result: list[dict[str, Any]] = []
+            for row in rows:
+                item = dict(row)
+                item["sheet"] = json.loads(item.pop("sheet_json"))
+                response_raw = item.pop("response_json", None)
+                item["response"] = json.loads(response_raw) if response_raw else None
+                item["degraded_store"] = bool(item.get("degraded_store"))
+                result.append(item)
+            return result
+        finally:
+            conn.close()
+
     def fetch_ledger_entries(self, limit: int = 200) -> list[dict[str, Any]]:
         """Read ordered ledger entries from ab_ledger."""
         conn = self._connect()
@@ -417,6 +707,21 @@ class HorologyExpWalStore:
                 item["payload"] = json.loads(item.pop("payload_json"))
                 result.append(item)
             return result
+        finally:
+            conn.close()
+
+    def get_ledger_entry(self, entry_id: str) -> dict[str, Any] | None:
+        """Fetch a single ledger row by its unique entry_id."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM ab_ledger WHERE entry_id = ?", (str(entry_id),)
+            ).fetchone()
+            if row is None:
+                return None
+            item = dict(row)
+            item["payload"] = json.loads(item.pop("payload_json"))
+            return item
         finally:
             conn.close()
 

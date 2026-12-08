@@ -54,6 +54,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_assign.add_argument("--rate-error", type=float, default=1.8)
     p_assign.add_argument("--rework-days", type=float, default=13.5)
     p_assign.add_argument("--logits", default="2.2,0.1,-1.1")
+    p_assign.add_argument(
+        "--layer-signals",
+        default=None,
+        help="Optional JSON object mapping layer_id/exp_id to per-layer risk/telemetry signals.",
+    )
+    p_assign.add_argument(
+        "--cascade-bindings",
+        default=None,
+        help="Optional JSON list of combination safety cascade bindings.",
+    )
+
+    p_adj = sub.add_parser(
+        "adjudication",
+        parents=[common_sub],
+        help="Fetch the original dispatch verdict sheet for a request id (retry returns the same sheet).",
+    )
+    p_adj.add_argument("--request-id", required=True)
 
     p_brk = sub.add_parser(
         "breaker", parents=[common_sub], help="Evaluate 30-day rework telemetry and trigger breaker if breached."
@@ -113,7 +130,25 @@ def dispatch_cli(argv: Sequence[str] | None = None) -> dict[str, Any]:
             "rework_days": args.rework_days,
             "risk_logits": _parse_logits(args.logits),
         }
+        if getattr(args, "layer_signals", None):
+            payload["layer_risks"] = json.loads(args.layer_signals)
+        if getattr(args, "cascade_bindings", None):
+            payload["cascade_bindings"] = json.loads(args.cascade_bindings)
         return pipeline.assign_dispatch(payload)
+
+    if args.command == "adjudication":
+        doc = pipeline.get_adjudication(args.request_id)
+        if doc is None:
+            raise KeyError(f"No adjudication sheet found for request_id={args.request_id}")
+        return {
+            "status": "ADJUDICATION_FOUND",
+            "request_id": args.request_id,
+            "adjudication": doc.get("adjudication"),
+            "response": doc.get("response"),
+            "ledger_entry_id": doc.get("ledger_entry_id"),
+            "config_version": doc.get("config_version"),
+            "config_hash": doc.get("config_hash"),
+        }
 
     if args.command == "breaker":
         rework_count = round(float(args.rework_rate) * int(args.sample_size))

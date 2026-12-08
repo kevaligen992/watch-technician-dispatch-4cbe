@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from watch_calib_ab.exp_wal_store import StaleVersionError
 from watch_calib_ab.pipeline import WatchCalibPipeline
@@ -19,7 +19,10 @@ ROUTE_MANIFEST: list[dict[str, str]] = [
     {"method": "GET", "path": "/routes", "summary": "List all HTTP JSON endpoints"},
     {"method": "GET", "path": "/api/v1/registry/experiments", "summary": "List persisted experiments and WAL version"},
     {"method": "GET", "path": "/api/v1/ledger/entries", "summary": "Fetch hash-chained ledger entries and chain check"},
-    {"method": "POST", "path": "/api/v1/route/assign", "summary": "Route watch dispatch request and record ledger entry"},
+    {"method": "GET", "path": "/api/v1/dispatch/adjudication", "summary": "Fetch the original dispatch verdict sheet by request_id (idempotent retry)"},
+    {"method": "POST", "path": "/api/v1/dispatch/adjudication", "summary": "Adjudicate a dispatch at the verdict path (idempotent by request_id)"},
+    {"method": "POST", "path": "/api/v1/dispatch/adjudicate", "summary": "Adjudicate a dispatch (alias of /api/v1/route/assign, idempotent by request_id)"},
+    {"method": "POST", "path": "/api/v1/route/assign", "summary": "Route watch dispatch, adopt a guarded recommendation combo, and record the adjudication sheet"},
     {"method": "POST", "path": "/api/v1/matrix/arbitrate", "summary": "Arbitrate orthogonal vs mutex experiment layers"},
     {"method": "POST", "path": "/api/v1/monitor/srm", "summary": "Run SRM chi-square and Welford cohort summary"},
     {"method": "POST", "path": "/api/v1/breaker/evaluate", "summary": "Evaluate 30-day rework breaker and OOD guard"},
@@ -110,6 +113,36 @@ class WatchCalibRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if parsed.path == "/api/v1/dispatch/adjudication":
+            query = parse_qs(parsed.query)
+            request_id = str(query.get("request_id", [""])[0]).strip()
+            if not request_id:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "BAD_REQUEST", "detail": "'request_id' query parameter is required"},
+                )
+                return
+            doc = pipe.get_adjudication(request_id)
+            if doc is None:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "ADJUDICATION_NOT_FOUND", "request_id": request_id},
+                )
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "found": True,
+                    "request_id": request_id,
+                    "adjudication": doc.get("adjudication"),
+                    "response": doc.get("response"),
+                    "ledger_entry_id": doc.get("ledger_entry_id"),
+                    "config_version": doc.get("config_version"),
+                    "config_hash": doc.get("config_hash"),
+                },
+            )
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": parsed.path})
 
     def do_POST(self) -> None:
@@ -118,6 +151,20 @@ class WatchCalibRequestHandler(BaseHTTPRequestHandler):
         try:
             body = self._read_json_body()
             if parsed.path == "/api/v1/route/assign":
+                result = pipe.assign_dispatch(body)
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if parsed.path == "/api/v1/dispatch/adjudicate":
+                # Adjudication-vocabulary alias of the dispatch entry: running
+                # the same request id again is idempotent and replays the sheet.
+                result = pipe.assign_dispatch(body)
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if parsed.path == "/api/v1/dispatch/adjudication":
+                # POST to the verdict path runs the same idempotent entry;
+                # GET with ?request_id= fetches the already-recorded sheet.
                 result = pipe.assign_dispatch(body)
                 self._send_json(HTTPStatus.OK, result)
                 return

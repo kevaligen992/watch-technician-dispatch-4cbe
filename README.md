@@ -27,6 +27,11 @@
    - 记录不可篡改的分流裁决单与熔断凭证（`prev_hash` 链式校验），支持通过临时文件 `flush + os.fsync + os.replace` 原子导出 JSON 审计快照。
 8. **分布外敏感度与 SRM 校准探针 (`horology_oos_probe`)**
    - 检测高风险稀缺机芯 OOD 请求敏感度、多顺序排列分流一致性与 SRM 校准偏差。
+9. **派单裁决单与推荐组合护栏 (`dispatch_adjudicator`)**
+   - 派单入口返回**实际采用的推荐组合**（每层仲裁命中的实验/桶臂 → 护栏与连带裁决后的最终实验/臂），并产出可逐行核对的**裁决单**：每层去向（保留 / 本层护栏回基线 / 连带回切 / 组合 OOD 回退 / 基线兜底）、风险分与走时偏离等依据数值与阈值、组合安全 attestation、最终派单结果。
+   - 命中多层时按各层 `risk_score` 与 `rate_error_sec_day`（及可选分层返修率）检查返修护栏，越线层回到 `control_baseline`。
+   - 对“仅对原组合成立”的安全结论维护组合绑定关系：异常层回切使原结论失效时，由系统按绑定关系**精确连带回切**相关层，未绑定的可靠推荐保留；绑定可声明回切后重算，重算通过则不连带。
+   - 裁决单与哈希链台账行在同一 `BEGIN IMMEDIATE` 事务提交，提交时校验钉住的 `config_version/config_hash`：派单中途并发更新配置时，尚未入账的旧版组合直接拒绝并按新配置重算；同一 `request_id` 重试返回原裁决单、不新增记录（`GET /api/v1/dispatch/adjudication?request_id=`、CLI `adjudication`）。
 
 ## 快速运行
 
@@ -42,6 +47,13 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m watch_calib_ab.cli demo
 PYTHONPATH=src python3 -m watch_calib_ab.cli degraded
 PYTHONPATH=src python3 -m watch_calib_ab.cli assign --request-id REQ-2026-01 --dispatcher DISP-SH-09 --caliber "Ｃａｌ．３２３５" --complication three_hand_date
+# 多层命中 + 分层风险护栏 + 组合连带回切（layer-signals / cascade-bindings 均为 JSON）
+PYTHONPATH=src python3 -m watch_calib_ab.cli assign --request-id REQ-2026-02 --dispatcher DISP-BJ-04 \
+  --caliber "ETA-7750 Valjoux" --complication chronograph \
+  --layer-signals '{"layer_sla_penalty_ortho":{"risk_score":0.97,"rate_error_sec_day":2.0}}' \
+  --cascade-bindings '[{"binding_id":"ranker_sla_joint","layer_ids":["layer_ranker_ortho","layer_sla_penalty_ortho"]}]'
+# 重试同一 request-id 只会返回原裁决单；也可单独取回
+PYTHONPATH=src python3 -m watch_calib_ab.cli adjudication --request-id REQ-2026-02
 PYTHONPATH=src python3 -m watch_calib_ab.cli breaker --exp-id exp_master_rank_v2 --rework-rate 0.145 --baseline-rate 0.032
 PYTHONPATH=src python3 -m watch_calib_ab.cli eval --cohort-file sample_data/horology_eval_scenarios.json
 ```

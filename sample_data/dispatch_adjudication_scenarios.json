@@ -1,0 +1,204 @@
+{
+  "description": "Dispatch adjudication scenarios: adopted combo, per-layer risk/timing guardrails, and precise cascade rollback. Each scenario is a raw /api/v1/route/assign payload plus expected dispositions.",
+  "thresholds": {
+    "layer_risk_score_limit": 0.8,
+    "rate_error_limit_sec_day": 6.0
+  },
+  "scenarios": [
+    {
+      "scenario_id": "SCN-HEALTHY-CHRONO",
+      "request": {
+        "request_id": "SCN-HEALTHY-CHRONO",
+        "dispatcher_id": "DISP-SCN-01",
+        "caliber_raw": "ETA-7750 Valjoux",
+        "complication": "chronograph",
+        "timestamp": "2026-06-15T06:30:00Z",
+        "risk_logits": [1.9, 0.2, -1.1],
+        "rate_error_sec_day": 2.1,
+        "rework_days": 14.5,
+        "layer_risks": {
+          "layer_chronograph_train": {"risk_score": 0.31, "rate_error_sec_day": 2.2},
+          "layer_ranker_ortho": {"risk_score": 0.22, "rate_error_sec_day": 1.8},
+          "layer_sla_penalty_ortho": {"risk_score": 0.18, "rate_error_sec_day": 2.0}
+        },
+        "cascade_bindings": []
+      },
+      "expect": {
+        "status": "ASSIGNED",
+        "adjudication_status": "ADOPTED",
+        "combo_layer_count": 3,
+        "dispositions": {
+          "layer_chronograph_train": "KEPT",
+          "layer_ranker_ortho": "KEPT",
+          "layer_sla_penalty_ortho": "KEPT"
+        }
+      }
+    },
+    {
+      "scenario_id": "SCN-RISK-BREACH-SLA",
+      "request": {
+        "request_id": "SCN-RISK-BREACH-SLA",
+        "dispatcher_id": "DISP-SCN-02",
+        "caliber_raw": "Cal.3235",
+        "complication": "three_hand_date",
+        "timestamp": "2026-06-15T14:30:00+08:00",
+        "risk_logits": [2.2, 0.1, -1.2],
+        "rate_error_sec_day": 1.8,
+        "rework_days": 13.0,
+        "layer_risks": {
+          "layer_ranker_ortho": {"risk_score": 0.12, "rate_error_sec_day": 1.8},
+          "layer_sla_penalty_ortho": {"risk_score": 0.96, "rate_error_sec_day": 1.2}
+        },
+        "cascade_bindings": []
+      },
+      "expect": {
+        "status": "BREAKER_FALLBACK",
+        "adjudication_status": "GUARDRAIL_ADJUSTED",
+        "combo_layer_count": 2,
+        "dispositions": {
+          "layer_ranker_ortho": "KEPT",
+          "layer_sla_penalty_ortho": "GUARDRAIL_ROLLBACK"
+        },
+        "adopted_exps": {
+          "layer_sla_penalty_ortho": "control_baseline"
+        },
+        "direct_rollback_layer_ids": ["layer_sla_penalty_ortho"],
+        "cascade_rollback_layer_ids": []
+      }
+    },
+    {
+      "scenario_id": "SCN-TIMING-BREACH-RANKER",
+      "request": {
+        "request_id": "SCN-TIMING-BREACH-RANKER",
+        "dispatcher_id": "DISP-SCN-03",
+        "caliber_raw": "ETA-2824-2",
+        "complication": "three_hand_date",
+        "timestamp": "2026-06-15T10:00:00Z",
+        "risk_logits": [1.4, -0.2, -0.9],
+        "rate_error_sec_day": 2.0,
+        "rework_days": 12.0,
+        "layer_risks": {
+          "layer_ranker_ortho": {"risk_score": 0.2, "rate_error_sec_day": 7.8},
+          "layer_sla_penalty_ortho": {"risk_score": 0.2, "rate_error_sec_day": 1.5}
+        },
+        "cascade_bindings": []
+      },
+      "expect": {
+        "status": "BREAKER_FALLBACK",
+        "adjudication_status": "GUARDRAIL_ADJUSTED",
+        "dispositions": {
+          "layer_ranker_ortho": "GUARDRAIL_ROLLBACK",
+          "layer_sla_penalty_ortho": "KEPT"
+        },
+        "reasons_include": {
+          "layer_ranker_ortho": "LAYER_TIMING_DEVIATION_EXCEEDED"
+        }
+      }
+    },
+    {
+      "scenario_id": "SCN-CASCADE-PRECISE",
+      "request": {
+        "request_id": "SCN-CASCADE-PRECISE",
+        "dispatcher_id": "DISP-SCN-04",
+        "caliber_raw": "ETA-7750 Valjoux",
+        "complication": "chronograph",
+        "timestamp": "2026-06-15T06:30:00Z",
+        "risk_logits": [1.9, 0.2, -1.1],
+        "rate_error_sec_day": 2.1,
+        "rework_days": 14.5,
+        "layer_risks": {
+          "layer_chronograph_train": {"risk_score": 0.31, "rate_error_sec_day": 2.2},
+          "layer_ranker_ortho": {"risk_score": 0.22, "rate_error_sec_day": 1.8},
+          "layer_sla_penalty_ortho": {"risk_score": 0.97, "rate_error_sec_day": 2.0}
+        },
+        "cascade_bindings": [
+          {
+            "binding_id": "SCN_BIND_RANKER_SLA",
+            "layer_ids": ["layer_ranker_ortho", "layer_sla_penalty_ortho"],
+            "cascade_targets": "bound_remaining",
+            "recompute_after_rollback": false,
+            "reason": "joint safety conclusion valid only for the original combo"
+          }
+        ]
+      },
+      "expect": {
+        "status": "BREAKER_FALLBACK",
+        "adjudication_status": "CASCADE_ADJUSTED",
+        "dispositions": {
+          "layer_chronograph_train": "KEPT",
+          "layer_ranker_ortho": "CASCADE_ROLLBACK",
+          "layer_sla_penalty_ortho": "GUARDRAIL_ROLLBACK"
+        },
+        "adopted_exps": {
+          "layer_ranker_ortho": "control_baseline",
+          "layer_sla_penalty_ortho": "control_baseline",
+          "layer_chronograph_train": "exp_chrono_bench_v2"
+        },
+        "direct_rollback_layer_ids": ["layer_sla_penalty_ortho"],
+        "cascade_rollback_layer_ids": ["layer_ranker_ortho"],
+        "kept_layer_ids": ["layer_chronograph_train"]
+      }
+    },
+    {
+      "scenario_id": "SCN-CASCADE-RECOMPUTE-PASS",
+      "request": {
+        "request_id": "SCN-CASCADE-RECOMPUTE-PASS",
+        "dispatcher_id": "DISP-SCN-05",
+        "caliber_raw": "ETA-7750 Valjoux",
+        "complication": "chronograph",
+        "timestamp": "2026-06-15T06:30:00Z",
+        "risk_logits": [1.9, 0.2, -1.1],
+        "rate_error_sec_day": 2.1,
+        "rework_days": 14.5,
+        "layer_risks": {
+          "layer_chronograph_train": {"risk_score": 0.31, "rate_error_sec_day": 2.2},
+          "layer_ranker_ortho": {"risk_score": 0.22, "rate_error_sec_day": 1.8},
+          "layer_sla_penalty_ortho": {"risk_score": 0.97, "rate_error_sec_day": 2.0}
+        },
+        "cascade_bindings": [
+          {
+            "binding_id": "SCN_BIND_RECOMPUTE",
+            "layer_ids": ["layer_ranker_ortho", "layer_sla_penalty_ortho"],
+            "cascade_targets": "bound_remaining",
+            "recompute_after_rollback": true
+          }
+        ]
+      },
+      "expect": {
+        "status": "BREAKER_FALLBACK",
+        "adjudication_status": "GUARDRAIL_ADJUSTED",
+        "dispositions": {
+          "layer_chronograph_train": "KEPT",
+          "layer_ranker_ortho": "KEPT",
+          "layer_sla_penalty_ortho": "GUARDRAIL_ROLLBACK"
+        },
+        "cascade_rollback_layer_ids": []
+      }
+    },
+    {
+      "scenario_id": "SCN-DEFAULT-CONFIG-CASCADE",
+      "request": {
+        "request_id": "SCN-DEFAULT-CONFIG-CASCADE",
+        "dispatcher_id": "DISP-SCN-06",
+        "caliber_raw": "ETA-7750 Valjoux",
+        "complication": "chronograph",
+        "timestamp": "2026-06-15T06:30:00Z",
+        "risk_logits": [1.9, 0.2, -1.1],
+        "rate_error_sec_day": 2.1,
+        "rework_days": 14.5,
+        "layer_risks": {
+          "layer_chronograph_train": {"risk_score": 0.99, "rate_error_sec_day": 2.0}
+        }
+      },
+      "expect": {
+        "status": "BREAKER_FALLBACK",
+        "adjudication_status": "ALL_BASELINE",
+        "dispositions": {
+          "layer_chronograph_train": "GUARDRAIL_ROLLBACK",
+          "layer_ranker_ortho": "CASCADE_ROLLBACK",
+          "layer_sla_penalty_ortho": "CASCADE_ROLLBACK"
+        }
+      }
+    }
+  ]
+}

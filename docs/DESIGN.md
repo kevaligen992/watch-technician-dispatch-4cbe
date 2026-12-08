@@ -52,3 +52,10 @@ watch_exp_registry ────────────────────�
 - `watch_exp_registry` 在写入 SQLite 时强制使用 `BEGIN IMMEDIATE` 校验 `expected_version == current_version`；陈旧版本提交直接返回版本冲突拒绝，避免并发回滚覆盖。
 - 若预设数据库父路径被非目录阻塞文件占据或无写权限，`exp_wal_store` 自动切换至可写临时兜底库并在状态载荷中标记 `degraded_mode=True`。
 - `caliber_ab_ledger` 写入台账时计算 `SHA-256(prev_hash + canonical_payload)` 串联校验和，导出 JSON 时先写同目录临时文件、执行 `flush()` 与 `os.fsync()`，再通过 `os.replace()` 原子替换目标文件。
+
+### 3.5 派单裁决组合、分层护栏与幂等入账（`dispatch_adjudicator`）
+
+- `dispatch_adjudicator` 子包在仲裁矩阵之上产出 `DispatchAdjudication` 裁决单：逐行记录每个命中层的仲裁实验/桶臂、护栏数值依据（风险分、走时日差、分层返修率）、处置去向（`KEPT` / `GUARDRAIL_ROLLBACK` / `CASCADE_ROLLBACK` / `COMBO_OOD_ROLLBACK` / `BASELINE_FALLBACK`）与最终派单结果；响应以 `recommended_combo` 给出实际采用的组合，并以 `adjudication` 全文供审计。
+- 分层护栏阈值集中在 `configs/watch_exp_policy.json` 的 `dispatch_adjudication`（风险分上限 `0.8`、走时偏离上限复用 `rework_guardrail.rate_error_limit_sec_day=6.0`）；请求可携带 `layer_risks` 等分层信号与 `cascade_bindings` 组合安全绑定，缺省信号由请求 logits 校准概率与返修率确定性合成，保证无额外输入时结果可复现。
+- 连带回切采用“组合安全 attestation + 绑定图”模型：直接越线层先回基线；仅当某绑定内的层被回切、原组合结论失效且不可重算通过时，才把绑定内其余层标记 `CASCADE_ROLLBACK`；未绑定层与重算通过的绑定层保持推荐，避免扩大回切面。
+- 裁决单经 `HorologyExpWalStore.commit_dispatch_adjudication` 在单个 `BEGIN IMMEDIATE` 事务内完成“按归一化 `request_id` 幂等查重 → 校验钉住的 `(version, config_hash)` → 追加哈希链 `DISPATCH_ADJUDICATION` 行 → 写 `dispatch_adjudications` 索引表”。配置在计算后、提交前变更时抛 `DispatchConfigConflictError`（`StaleVersionError` 子类）且零写入，`WatchCalibPipeline` 捕获后按最新配置重算；重试命中已有裁决时直接回放缓存的入口响应，不新增台账记录。

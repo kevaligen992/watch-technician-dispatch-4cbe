@@ -21,5 +21,32 @@
     "std_rate_error": 1.15,
     "mean_rework_days": 14.2,
     "std_rework_days": 4.5
+  },
+  "dispatch_adjudication": {
+    "schema_version": 1,
+    "layer_risk_score_limit": 0.8,
+    "rate_error_limit_sec_day": 6.0,
+    "risk_score_min": 0.0,
+    "risk_score_max": 1.0,
+    "composite_risk_rework_weight": 0.6,
+    "max_commit_attempts": 6,
+    "cascade_bindings": [
+      {
+        "binding_id": "bind_master_skill_joint_safety",
+        "layer_ids": ["layer_complication_mutex", "layer_ranker_ortho"],
+        "cascade_targets": "bound_remaining",
+        "recompute_after_rollback": false,
+        "reason": "高复杂专派与技能排序的联合安全结论仅对原组合成立，异常层回切后绑定层连带回切",
+        "attestation_kind": "HIGH_COMPLICATION_COMBO_SAFETY"
+      },
+      {
+        "binding_id": "bind_chrono_ranker_sla_joint_safety",
+        "layer_ids": ["layer_chronograph_train", "layer_ranker_ortho", "layer_sla_penalty_ortho"],
+        "cascade_targets": "bound_remaining",
+        "recompute_after_rollback": false,
+        "reason": "计时擒纵组合的安全校准绑定完整三层，换掉异常层后原结论失效，系统连带回切其余绑定层",
+        "attestation_kind": "CHRONO_COMBO_SAFETY"
+      }
+    ]
   }
 }
