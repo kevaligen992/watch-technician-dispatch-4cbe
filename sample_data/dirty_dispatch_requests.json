@@ -1,0 +1,74 @@
+{
+  "description": "Mixed clean and dirty mechanical watch technician dispatch requests for routing, window overlap, and OOD testing.",
+  "requests": [
+    {
+      "request_id": "\ufeffREQ-SH-7001\u200b",
+      "dispatcher_id": "DISP-SH-09",
+      "caliber_raw": "Ｃａｌ．３２３５　／　７０ｈ",
+      "complication": "three_hand_date",
+      "target_cosc_sec_day": 2.0,
+      "timestamp": "2026-06-15T14:30:00+08:00",
+      "risk_logits": [2.4, -0.3, -1.5],
+      "rate_error_sec_day": 1.4,
+      "rework_days": 11.0
+    },
+    {
+      "request_id": "REQ-BJ-7002",
+      "dispatcher_id": "DISP-BJ-04",
+      "caliber_raw": "ETA-7750 Valjoux\u200c",
+      "complication": "chronograph",
+      "target_cosc_sec_day": 4.0,
+      "timestamp": "2026-06-15T06:30:00Z",
+      "risk_logits": [1.9, 0.2, -1.1],
+      "rate_error_sec_day": 2.1,
+      "rework_days": 14.5
+    },
+    {
+      "request_id": "REQ-GZ-7003",
+      "dispatcher_id": "DISP-GZ-12",
+      "caliber_raw": "Cal.89 Tourbillon-MinuteRepeater",
+      "complication": "tourbillon",
+      "target_cosc_sec_day": 1.0,
+      "timestamp": "2026-06-15T07:00:00Z",
+      "risk_logits": [500.0, 498.5, -500.0],
+      "rate_error_sec_day": 28.5,
+      "rework_days": 29.0
+    },
+    {
+      "request_id": "REQ-SZ-7004",
+      "dispatcher_id": "DISP-SZ-02",
+      "caliber_raw": "  ＥＴＡ－２８２４－２  ",
+      "complication": "three_hand_date",
+      "target_cosc_sec_day": 5.0,
+      "timestamp": "2026-06-15T07:15:00Z",
+      "risk_logits": [-495.0, -497.0, -500.0],
+      "rate_error_sec_day": 1.6,
+      "rework_days": 12.0
+    },
+    {
+      "request_id": "REQ-HZ-7005-BOUNDARY",
+      "dispatcher_id": "DISP-HZ-03",
+      "caliber_raw": "Cal.1120 GMT",
+      "complication": "gmt",
+      "target_cosc_sec_day": 3.0,
+      "timestamp": "2027-01-01T00:00:00Z",
+      "risk_logits": [1.6, -0.2, -1.0],
+      "rate_error_sec_day": 2.3,
+      "rework_days": 15.0
+    }
+  ],
+  "overlapping_windows": [
+    {
+      "exp_id": "exp_tourbillon_master_v1",
+      "mutex_domain": "high_complication_dispatch",
+      "start_utc": "2026-06-01T00:00:00Z",
+      "end_utc": "2026-06-30T00:00:00Z"
+    },
+    {
+      "exp_id": "exp_chrono_bench_v2",
+      "mutex_domain": "high_complication_dispatch",
+      "start_utc": "2026-06-15T08:00:00+08:00",
+      "end_utc": "2026-07-15T00:00:00Z"
+    }
+  ]
+}

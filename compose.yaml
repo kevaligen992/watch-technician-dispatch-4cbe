@@ -1,0 +1,16 @@
+services:
+  watch-calib-ab:
+    build: .
+    container_name: watch_calib_ab
+    environment:
+      WATCH_CALIB_HOST: "0.0.0.0"
+      WATCH_CALIB_PORT: "8000"
+      WATCH_CALIB_DB_PATH: "/tmp/watch_calib_ab.sqlite3"
+      WATCH_CALIB_EXPORT_DIR: "/tmp/watch_calib_exports"
+    ports:
+      - "20020:8000"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3

@@ -1,0 +1,25 @@
+{
+  "policy_version": 1,
+  "salt_seed": "horology-dispatch-2026-v1",
+  "srm_alpha": 0.01,
+  "srm_chi2_threshold": 6.6349,
+  "rework_guardrail": {
+    "max_30d_rework_rate": 0.065,
+    "max_relative_uplift": 0.02,
+    "min_sample_size": 30,
+    "baseline_rate": 0.032,
+    "rate_error_limit_sec_per_day": 6.0
+  },
+  "calibration": {
+    "temperature": 1.35,
+    "free_energy_threshold": -1.8,
+    "z_norm_threshold": 4.2,
+    "welford_eps": 1e-12
+  },
+  "baseline_stats": {
+    "mean_rate_error": 1.85,
+    "std_rate_error": 1.15,
+    "mean_rework_days": 14.2,
+    "std_rework_days": 4.5
+  }
+}

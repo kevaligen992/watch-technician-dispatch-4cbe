@@ -1,0 +1,453 @@
+"""SQLite WAL persistence engine with BEGIN IMMEDIATE optimistic locking and fallback path recovery."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+class StaleVersionError(RuntimeError):
+    """Raised when optimistic expected_version mismatches persisted state version."""
+
+    def __init__(self, expected_version: int, actual_version: int) -> None:
+        self.expected_version = expected_version
+        self.actual_version = actual_version
+        super().__init__(
+            f"Stale config version: expected={expected_version}, actual={actual_version}"
+        )
+
+
+@dataclass(frozen=True)
+class StoreStatus:
+    """Snapshot of the active SQLite WAL store state."""
+
+    requested_path: str
+    active_path: str
+    degraded_mode: bool
+    fallback_reason: str
+    version: int
+    config_hash: str
+    experiment_count: int
+    ledger_count: int
+
+
+def compute_config_hash(
+    version: int,
+    experiments: list[dict[str, Any]],
+    salt_seed: str = "horology-dispatch-2026-v1",
+) -> str:
+    """Compute canonical SHA-256 config_hash over experiment states and version."""
+    ordered = sorted(
+        (
+            {
+                "exp_id": str(item.get("exp_id", "")),
+                "layer_id": str(item.get("layer_id", "")),
+                "status": str(item.get("status", "")),
+                "treatment_arm": str(item.get("treatment_arm", "")),
+                "trip_reason": str(item.get("trip_reason", "")),
+            }
+            for item in experiments
+        ),
+        key=lambda row: row["exp_id"],
+    )
+    material = json.dumps(
+        {"version": version, "salt_seed": salt_seed, "experiments": ordered},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:24]
+
+
+class HorologyExpWalStore:
+    """Thread-safe SQLite WAL store supporting optimistic locking and degraded path fallback."""
+
+    def __init__(self, db_path: str | Path, salt_seed: str = "horology-dispatch-2026-v1") -> None:
+        self.requested_path = str(db_path)
+        self.salt_seed = salt_seed
+        self.degraded_mode = False
+        self.fallback_reason = ""
+        self.active_path = self._resolve_writable_db_path(Path(db_path))
+        self._init_schema()
+
+    def _resolve_writable_db_path(self, target: Path) -> str:
+        """Open target SQLite path or fall back to temp storage if parent path is blocked."""
+        if str(target) == ":memory:":
+            return ":memory:"
+        try:
+            parent = target.parent
+            if parent.exists() and not parent.is_dir():
+                raise NotADirectoryError(f"Parent path is a regular file: {parent}")
+            for ancestor in parent.parents:
+                if ancestor.exists() and not ancestor.is_dir():
+                    raise NotADirectoryError(f"Ancestor path is a regular file: {ancestor}")
+            parent.mkdir(parents=True, exist_ok=True)
+            probe_conn = sqlite3.connect(str(target), timeout=3.0, isolation_level=None)
+            try:
+                probe_conn.execute("PRAGMA journal_mode=WAL")
+                probe_conn.execute("CREATE TABLE IF NOT EXISTS _probe_init (id INTEGER PRIMARY KEY)")
+            finally:
+                probe_conn.close()
+            return str(target)
+        except (OSError, sqlite3.Error) as exc:
+            digest = hashlib.sha256(str(target).encode("utf-8")).hexdigest()[:12]
+            fallback = Path(tempfile.gettempdir()) / f"watch_calib_ab_fallback_{digest}_{os.getpid()}.sqlite3"
+            self.degraded_mode = True
+            self.fallback_reason = f"{type(exc).__name__}: {exc}"
+            return str(fallback)
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.active_path, timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=3000")
+        return conn
+
+    def _init_schema(self) -> None:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS exp_config_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    version INTEGER NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    updated_at_utc INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS experiments (
+                    exp_id TEXT PRIMARY KEY,
+                    layer_id TEXT NOT NULL,
+                    treatment_arm TEXT NOT NULL,
+                    control_arm TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    trip_reason TEXT NOT NULL DEFAULT '',
+                    updated_at_utc INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ab_ledger (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entry_id TEXT UNIQUE NOT NULL,
+                    event_kind TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    exp_id TEXT NOT NULL,
+                    arm TEXT NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    prev_hash TEXT NOT NULL,
+                    entry_hash TEXT NOT NULL,
+                    created_at_utc INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS telemetry_snapshots (
+                    snapshot_id TEXT PRIMARY KEY,
+                    exp_id TEXT NOT NULL,
+                    sample_size INTEGER NOT NULL,
+                    rework_rate REAL NOT NULL,
+                    mean_rate_error REAL NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at_utc INTEGER NOT NULL
+                )
+                """
+            )
+            row = conn.execute("SELECT version, config_hash FROM exp_config_state WHERE id = 1").fetchone()
+            if row is None:
+                now = int(time.time())
+                init_hash = compute_config_hash(1, [], self.salt_seed)
+                conn.execute(
+                    "INSERT INTO exp_config_state (id, version, config_hash, updated_at_utc) VALUES (1, 1, ?, ?)",
+                    (init_hash, now),
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def seed_experiments(self, experiments: list[dict[str, Any]]) -> StoreStatus:
+        """Idempotently populate seed experiments if the registry table is empty."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT COUNT(*) AS cnt FROM experiments").fetchone()["cnt"]
+            state = conn.execute("SELECT version, config_hash FROM exp_config_state WHERE id = 1").fetchone()
+            version = int(state["version"])
+            if existing == 0 and experiments:
+                now = int(time.time())
+                cfg_hash = compute_config_hash(version, experiments, self.salt_seed)
+                for exp in experiments:
+                    conn.execute(
+                        """
+                        INSERT INTO experiments (
+                            exp_id, layer_id, treatment_arm, control_arm,
+                            status, version, config_hash, trip_reason, updated_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(exp["exp_id"]),
+                            str(exp["layer_id"]),
+                            str(exp["treatment_arm"]),
+                            str(exp.get("control_arm", "control_baseline")),
+                            str(exp.get("status", "ACTIVE")),
+                            version,
+                            cfg_hash,
+                            str(exp.get("trip_reason", "")),
+                            now,
+                        ),
+                    )
+                conn.execute(
+                    "UPDATE exp_config_state SET config_hash = ?, updated_at_utc = ? WHERE id = 1",
+                    (cfg_hash, now),
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+        return self.get_status()
+
+    def get_status(self) -> StoreStatus:
+        """Return current persisted version, config_hash, and table row counts."""
+        conn = self._connect()
+        try:
+            state = conn.execute("SELECT version, config_hash FROM exp_config_state WHERE id = 1").fetchone()
+            exp_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM experiments").fetchone()["cnt"]
+            ledger_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM ab_ledger").fetchone()["cnt"]
+            return StoreStatus(
+                requested_path=self.requested_path,
+                active_path=self.active_path,
+                degraded_mode=self.degraded_mode,
+                fallback_reason=self.fallback_reason,
+                version=int(state["version"]),
+                config_hash=str(state["config_hash"]),
+                experiment_count=int(exp_cnt),
+                ledger_count=int(ledger_cnt),
+            )
+        finally:
+            conn.close()
+
+    def list_experiments(self) -> list[dict[str, Any]]:
+        """List all persisted experiment records ordered by exp_id."""
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT * FROM experiments ORDER BY exp_id ASC").fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    def get_experiment(self, exp_id: str) -> dict[str, Any] | None:
+        """Fetch a single experiment record by exp_id."""
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM experiments WHERE exp_id = ?", (exp_id,)).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def transition_experiment_status(
+        self,
+        exp_id: str,
+        new_status: str,
+        expected_version: int,
+        reason: str = "",
+        treatment_arm: str | None = None,
+        layer_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically transition experiment status using BEGIN IMMEDIATE optimistic version lock."""
+        now = int(time.time())
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            state = conn.execute("SELECT version, config_hash FROM exp_config_state WHERE id = 1").fetchone()
+            current_version = int(state["version"])
+            if expected_version != current_version:
+                conn.execute("ROLLBACK")
+                raise StaleVersionError(expected_version, current_version)
+            next_version = current_version + 1
+            existing = conn.execute("SELECT * FROM experiments WHERE exp_id = ?", (exp_id,)).fetchone()
+            if existing is None:
+                if not layer_id or not treatment_arm:
+                    conn.execute("ROLLBACK")
+                    raise KeyError(f"Unknown experiment '{exp_id}' and missing layer_id/treatment_arm")
+                conn.execute(
+                    """
+                    INSERT INTO experiments (
+                        exp_id, layer_id, treatment_arm, control_arm,
+                        status, version, config_hash, trip_reason, updated_at_utc
+                    ) VALUES (?, ?, ?, 'control_baseline', ?, ?, '', ?, ?)
+                    """,
+                    (exp_id, layer_id, treatment_arm, new_status, next_version, reason, now),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE experiments
+                    SET status = ?, version = ?, trip_reason = ?, updated_at_utc = ?
+                    WHERE exp_id = ?
+                    """,
+                    (new_status, next_version, reason, now, exp_id),
+                )
+            all_rows = [dict(r) for r in conn.execute("SELECT * FROM experiments ORDER BY exp_id ASC").fetchall()]
+            new_hash = compute_config_hash(next_version, all_rows, self.salt_seed)
+            conn.execute(
+                "UPDATE experiments SET config_hash = ? WHERE exp_id = ?",
+                (new_hash, exp_id),
+            )
+            conn.execute(
+                "UPDATE exp_config_state SET version = ?, config_hash = ?, updated_at_utc = ? WHERE id = 1",
+                (next_version, new_hash, now),
+            )
+            conn.execute("COMMIT")
+            updated = self.get_experiment(exp_id)
+            return {
+                "exp_id": exp_id,
+                "previous_version": current_version,
+                "new_version": next_version,
+                "config_hash": new_hash,
+                "status": new_status,
+                "reason": reason,
+                "experiment": updated,
+            }
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def append_ledger_entry(
+        self,
+        entry_id: str,
+        event_kind: str,
+        request_id: str,
+        exp_id: str,
+        arm: str,
+        config_hash: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Append a SHA-256 hash-chained row into ab_ledger inside BEGIN IMMEDIATE."""
+        now = int(time.time())
+        canonical_payload = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            last = conn.execute("SELECT entry_hash FROM ab_ledger ORDER BY seq DESC LIMIT 1").fetchone()
+            prev_hash = str(last["entry_hash"]) if last is not None else "0" * 64
+            digest_input = f"{prev_hash}|{entry_id}|{event_kind}|{request_id}|{exp_id}|{arm}|{config_hash}|{canonical_payload}"
+            entry_hash = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()
+            conn.execute(
+                """
+                INSERT INTO ab_ledger (
+                    entry_id, event_kind, request_id, exp_id, arm,
+                    config_hash, payload_json, prev_hash, entry_hash, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry_id,
+                    event_kind,
+                    request_id,
+                    exp_id,
+                    arm,
+                    config_hash,
+                    canonical_payload,
+                    prev_hash,
+                    entry_hash,
+                    now,
+                ),
+            )
+            seq_row = conn.execute("SELECT seq FROM ab_ledger WHERE entry_id = ?", (entry_id,)).fetchone()
+            conn.execute("COMMIT")
+            return {
+                "seq": int(seq_row["seq"]),
+                "entry_id": entry_id,
+                "event_kind": event_kind,
+                "request_id": request_id,
+                "exp_id": exp_id,
+                "arm": arm,
+                "config_hash": config_hash,
+                "payload": payload,
+                "prev_hash": prev_hash,
+                "entry_hash": entry_hash,
+                "created_at_utc": now,
+            }
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def fetch_ledger_entries(self, limit: int = 200) -> list[dict[str, Any]]:
+        """Read ordered ledger entries from ab_ledger."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM ab_ledger ORDER BY seq ASC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            result: list[dict[str, Any]] = []
+            for row in rows:
+                item = dict(row)
+                item["payload"] = json.loads(item.pop("payload_json"))
+                result.append(item)
+            return result
+        finally:
+            conn.close()
+
+    def record_telemetry_snapshot(
+        self,
+        snapshot_id: str,
+        exp_id: str,
+        sample_size: int,
+        rework_rate: float,
+        mean_rate_error: float,
+        status: str,
+    ) -> None:
+        """Persist a 30-day rework telemetry snapshot for auditing."""
+        now = int(time.time())
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO telemetry_snapshots (
+                    snapshot_id, exp_id, sample_size, rework_rate, mean_rate_error, status, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (snapshot_id, exp_id, sample_size, rework_rate, mean_rate_error, status, now),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()

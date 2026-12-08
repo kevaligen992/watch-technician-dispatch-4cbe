@@ -1,0 +1,82 @@
+{
+  "layers": [
+    {
+      "layer_id": "layer_complication_mutex",
+      "layer_mode": "mutex",
+      "mutex_domain": "high_complication_dispatch",
+      "layer_salt": "salt_comp_mutex_91a",
+      "priority_rank": 1,
+      "layer_weight": 100
+    },
+    {
+      "layer_id": "layer_chronograph_train",
+      "layer_mode": "mutex",
+      "mutex_domain": "high_complication_dispatch",
+      "layer_salt": "salt_chrono_mutex_34b",
+      "priority_rank": 2,
+      "layer_weight": 85
+    },
+    {
+      "layer_id": "layer_ranker_ortho",
+      "layer_mode": "orthogonal",
+      "mutex_domain": "ranker_slot",
+      "layer_salt": "salt_ranker_ortho_77c",
+      "priority_rank": 10,
+      "layer_weight": 70
+    },
+    {
+      "layer_id": "layer_sla_penalty_ortho",
+      "layer_mode": "orthogonal",
+      "mutex_domain": "sla_display_slot",
+      "layer_salt": "salt_sla_ortho_52d",
+      "priority_rank": 20,
+      "layer_weight": 60
+    }
+  ],
+  "experiments": [
+    {
+      "exp_id": "exp_tourbillon_master_v1",
+      "layer_id": "layer_complication_mutex",
+      "treatment_arm": "master_craftsman_boost",
+      "control_arm": "control_baseline",
+      "traffic_ratio": {"control_baseline": 0.5, "master_craftsman_boost": 0.5},
+      "start_utc": "2026-01-01T00:00:00Z",
+      "end_utc": "2027-01-01T00:00:00Z",
+      "status": "ACTIVE",
+      "target_complications": ["tourbillon", "perpetual_calendar", "minute_repeater"]
+    },
+    {
+      "exp_id": "exp_chrono_bench_v2",
+      "layer_id": "layer_chronograph_train",
+      "treatment_arm": "chrono_specialist_rerank",
+      "control_arm": "control_baseline",
+      "traffic_ratio": {"control_baseline": 0.5, "chrono_specialist_rerank": 0.5},
+      "start_utc": "2026-01-01T00:00:00+00:00",
+      "end_utc": "2026-12-31T23:59:59Z",
+      "status": "ACTIVE",
+      "target_complications": ["chronograph", "rattrapante"]
+    },
+    {
+      "exp_id": "exp_caliber_skill_rank_v3",
+      "layer_id": "layer_ranker_ortho",
+      "treatment_arm": "caliber_affinity_rerank",
+      "control_arm": "control_baseline",
+      "traffic_ratio": {"control_baseline": 0.5, "caliber_affinity_rerank": 0.5},
+      "start_utc": "2026-01-01T08:00:00+08:00",
+      "end_utc": "2027-01-01T08:00:00+08:00",
+      "status": "ACTIVE",
+      "target_complications": ["three_hand_date", "gmt", "chronograph", "tourbillon"]
+    },
+    {
+      "exp_id": "exp_turnaround_sla_v1",
+      "layer_id": "layer_sla_penalty_ortho",
+      "treatment_arm": "turnaround_balance_v1",
+      "control_arm": "control_baseline",
+      "traffic_ratio": {"control_baseline": 0.5, "turnaround_balance_v1": 0.5},
+      "start_utc": "2026-01-01T00:00:00Z",
+      "end_utc": "2027-01-01T00:00:00Z",
+      "status": "ACTIVE",
+      "target_complications": ["three_hand_date", "gmt", "chronograph"]
+    }
+  ]
+}

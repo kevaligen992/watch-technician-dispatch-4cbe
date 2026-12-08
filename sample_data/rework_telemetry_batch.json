@@ -1,0 +1,52 @@
+{
+  "description": "30-day rate-error and rework telemetry cohorts with 1e5 baseline offsets, zero-variance batches, and SRM imbalance.",
+  "srm_batches": [
+    {
+      "layer_id": "layer_ranker_ortho",
+      "observed_counts": {"control_baseline": 508, "caliber_affinity_rerank": 492},
+      "expected_ratios": {"control_baseline": 0.5, "caliber_affinity_rerank": 0.5}
+    },
+    {
+      "layer_id": "layer_complication_mutex",
+      "observed_counts": {"control_baseline": 640, "master_craftsman_boost": 360},
+      "expected_ratios": {"control_baseline": 0.5, "master_craftsman_boost": 0.5}
+    }
+  ],
+  "welford_cohorts": [
+    {
+      "cohort_id": "caliber_3235_offset_1e5",
+      "rate_errors_sec_day": [100001.2, 100001.5, 100001.8, 100002.1, 100001.4],
+      "rework_flags": [0, 0, 0, 0, 0]
+    },
+    {
+      "cohort_id": "eta_2824_zero_var",
+      "rate_errors_sec_day": [100000.0, 100000.0, 100000.0, 100000.0],
+      "rework_flags": [0, 0, 0, 0]
+    },
+    {
+      "cohort_id": "chrono_7750_spike",
+      "rate_errors_sec_day": [4.8, 6.2, 7.9, 9.4, 11.2, 8.5],
+      "rework_flags": [1, 1, 0, 1, 1, 0]
+    }
+  ],
+  "breaker_events": [
+    {
+      "exp_id": "exp_chrono_bench_v2",
+      "sample_size": 120,
+      "rework_count": 18,
+      "baseline_rate": 0.032,
+      "logits": [500.0, 499.0, -500.0],
+      "rate_error_sec_day": 14.5,
+      "rework_days": 24.0
+    },
+    {
+      "exp_id": "exp_caliber_skill_rank_v3",
+      "sample_size": 150,
+      "rework_count": 4,
+      "baseline_rate": 0.032,
+      "logits": [2.2, 0.1, -1.2],
+      "rate_error_sec_day": 1.7,
+      "rework_days": 13.0
+    }
+  ]
+}

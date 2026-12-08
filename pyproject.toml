@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "watch-calib-ab"
+version = "0.1.0"
+description = "Mechanical watch service technician recommendation orthogonal A/B routing and 30-day timing rework circuit-breaker engine."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]

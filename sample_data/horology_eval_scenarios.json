@@ -1,0 +1,36 @@
+{
+  "description": "Evaluation scenarios covering normal uplift, empty cohort, and all-negative rework buckets.",
+  "cohorts": [
+    {
+      "cohort_id": "normal_caliber_3235",
+      "control": [
+        {"rate_error": 2.8, "rework": 0, "prob": 0.12},
+        {"rate_error": 3.4, "rework": 1, "prob": 0.35},
+        {"rate_error": 2.2, "rework": 0, "prob": 0.08},
+        {"rate_error": 3.1, "rework": 0, "prob": 0.15}
+      ],
+      "treatment": [
+        {"rate_error": 1.6, "rework": 0, "prob": 0.06},
+        {"rate_error": 1.9, "rework": 0, "prob": 0.07},
+        {"rate_error": 1.4, "rework": 0, "prob": 0.05},
+        {"rate_error": 2.0, "rework": 0, "prob": 0.09}
+      ]
+    },
+    {
+      "cohort_id": "empty_vintage_pocket",
+      "control": [],
+      "treatment": []
+    },
+    {
+      "cohort_id": "all_negative_tourbillon_failures",
+      "control": [
+        {"rate_error": 9.5, "rework": 1, "prob": 0.82},
+        {"rate_error": 10.1, "rework": 1, "prob": 0.88}
+      ],
+      "treatment": [
+        {"rate_error": 11.4, "rework": 1, "prob": 0.91},
+        {"rate_error": 12.2, "rework": 1, "prob": 0.94}
+      ]
+    }
+  ]
+}
